@@ -4,14 +4,17 @@ import numpy as np
 from scipy.spatial import distance_matrix
 
 
-def similarity_align(recon, truth):
+def similarity_align(recon, truth, return_mask=False):
     """Align `recon` to `truth` by a similarity transform (translation, rotation, reflection, one global scale),
-    least squares. Returns (aligned recon, centered truth). Rows with non-finite coordinates are dropped from both."""
+    least squares. Returns (aligned recon, centered truth). Rows with non-finite coordinates (e.g. beads with no
+    counts, which reconstruct returns as NaN) are dropped from both, so the outputs can be shorter than the inputs;
+    with return_mask=True the boolean mask of kept input rows is returned as a third value."""
     recon, truth = np.asarray(recon, float), np.asarray(truth, float)
     ok = np.isfinite(recon).all(1) & np.isfinite(truth).all(1)
     P, T = recon[ok] - recon[ok].mean(0), truth[ok] - truth[ok].mean(0)
     U, s, Vt = np.linalg.svd(P.T @ T)
-    return P @ (U @ Vt) * (s.sum() / np.sum(P ** 2)), T
+    A = P @ (U @ Vt) * (s.sum() / np.sum(P ** 2))
+    return (A, T, ok) if return_mask else (A, T)
 
 
 def neighbors_kept(recon, truth, k=10):

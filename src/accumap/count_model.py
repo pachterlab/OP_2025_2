@@ -863,20 +863,20 @@ class _Counts:
 
     def __init__(self, Csp, dev, shared):
         torch = _torch()
-        coo = Csp.tocoo()
         self.shared = shared
         self.n_r, self.n_o = Csp.shape
         self.dev = torch.device(dev) if not isinstance(dev, torch.device) else dev
         self.host = (COUNTS_ON_HOST if COUNTS_ON_HOST is not None
-                     else (LENGTH_REF_UM is not None and coo.nnz > COUNTS_HOST_ABOVE))
+                     else (LENGTH_REF_UM is not None and Csp.nnz > COUNTS_HOST_ABOVE))
         self.compact = False
         self.parts, self._csr = None, None
         if MULTI_GPU and LENGTH_REF_UM is not None and self.dev.type == "cuda":
             # counts split by rows into equal-nnz shares, compact on each device; the full matrix in pinned host memory
-            self._csr = Csp.tocsr()
-            self._build_parts()
+            # shares are built after the kernel fit (restore_parts; the fit uses a row subset from host memory): 11-29, a
+            # 1.48M-bead / 2.43B-nonzero sim ran out of GPU 0 memory in the fit with GPU 0's share resident
+            self._csr = Csp.tocsr(); self.streamed_frac = 0.0
             self.host = True
-        if self.host and COUNTS_ON_HOST is None and self.dev.type == "cuda" and COUNTS_COMPACT is not False and self.parts is None:
+        if self.host and COUNTS_ON_HOST is None and self.dev.type == "cuda" and COUNTS_COMPACT is not False and self._csr is None:
             # compact device storage instead of streaming, if it fits: rows implicit (CSR row pointer), int32 columns,
             # int16 values (~6 bytes per count)
             csr = Csp.tocsr()
@@ -892,12 +892,21 @@ class _Counts:
         if self.compact:
             pass
         elif self.host:
+            # filled block by block straight from CSR into (pinned) host tensors, row-major as tocoo() would give: no
+            # COO copy, no unpinned copy (11-27: tocoo + tensor + pin_memory peaked at +37 B per nonzero, 18 mm 16.6 GB)
             pin = self.dev.type == "cuda"
-            self.rows = torch.tensor(coo.row, dtype=idt); self.cols = torch.tensor(coo.col, dtype=idt)
-            self.vals = torch.tensor(coo.data, dtype=torch.float32)
-            if pin:
-                self.rows, self.cols, self.vals = self.rows.pin_memory(), self.cols.pin_memory(), self.vals.pin_memory()
+            csr = Csp.tocsr(); nnz = csr.nnz
+            self.rows = torch.empty(nnz, dtype=idt, pin_memory=pin); self.cols = torch.empty(nnz, dtype=idt, pin_memory=pin)
+            self.vals = torch.empty(nnz, dtype=torch.float32, pin_memory=pin)
+            ip = csr.indptr; step = max(1, int(np.searchsorted(ip, min(nnz, 1 << 26))))
+            for i0 in range(0, csr.shape[0], step):
+                i1 = min(i0 + step, csr.shape[0]); a, b = int(ip[i0]), int(ip[i1])
+                if b > a:
+                    self.rows[a:b] = torch.from_numpy(np.repeat(np.arange(i0, i1, dtype=np.int64), np.diff(ip[i0:i1 + 1])))
+                    self.cols[a:b] = torch.from_numpy(csr.indices[a:b]); self.vals[a:b] = torch.from_numpy(csr.data[a:b])
+            del csr
         else:
+            coo = Csp.tocoo()
             self.rows = torch.tensor(coo.row, dtype=idt, device=dev)
             self.cols = torch.tensor(coo.col, dtype=idt, device=dev)
             self.vals = torch.tensor(coo.data, dtype=torch.float32, device=dev)
@@ -1105,8 +1114,8 @@ class _CSRPad:
     indices (field="indices") or counts (field="data"), zero beyond each row's length (as the padded table).
     With PAD_NUMBA, a numba multithreaded gather (when available)."""
 
-    def __init__(self, indptr, arr):
-        self.indptr, self.arr = indptr, arr
+    def __init__(self, indptr, arr, as_long=False):
+        self.indptr, self.arr, self.as_long = indptr, arr, as_long      # as_long: int32 storage, int64 batches out
         self.np_indptr, self.np_arr = indptr.numpy(), arr.numpy()
 
     def __getitem__(self, key):
@@ -1117,13 +1126,15 @@ class _CSRPad:
             k = sl.stop
             out = np.zeros((len(rows), k), dtype=self.np_arr.dtype)
             g(self.np_indptr, self.np_arr, np.asarray(rows, dtype=np.int64), int(k), out)
-            return torch.from_numpy(out)
+            out = torch.from_numpy(out)
+            return out.long() if self.as_long else out
         k = sl.stop
         start = self.indptr[rows]; ln = self.indptr[rows + 1] - start
         pos = start[:, None] + torch.arange(k)[None, :]
         m = torch.arange(k)[None, :] < ln[:, None]
         out = self.arr[pos.clamp(max=len(self.arr) - 1)]
-        return torch.where(m, out, torch.zeros((), dtype=out.dtype))
+        out = torch.where(m, out, torch.zeros((), dtype=out.dtype))
+        return out.long() if self.as_long else out
 
 
 DEVICE_PAD = None              # refinement partner lists on the GPU(s) (padded per batch there; no CPU padding): None = with
@@ -1187,8 +1198,11 @@ def _padded_sparse(Csr, dev, device_ok=True):
             return _DevPad(Csr, devs), None, torch.tensor(nnz), np.argsort(nnz)
         PAD_LOG.append("cpu")
         ip = torch.tensor(Csr.indptr, dtype=torch.long)
-        return (_CSRPad(ip, torch.tensor(Csr.indices, dtype=torch.long)), _CSRPad(ip, torch.tensor(Csr.data, dtype=torch.float32)),
-                torch.tensor(nnz), np.argsort(nnz))
+        # views of the CSR's own int32 columns / float32 counts where possible (11-27: int64 + float32 copies of both
+        # sides were 24 B per nonzero for the whole refinement); batches come out int64 as before
+        cols = torch.from_numpy(np.ascontiguousarray(Csr.indices, dtype=np.int32))
+        vals = torch.from_numpy(np.ascontiguousarray(Csr.data, dtype=np.float32))
+        return (_CSRPad(ip, cols, as_long=True), _CSRPad(ip, vals), torch.tensor(nnz), np.argsort(nnz))
     K = max(int(nnz.max()), 1)
     idx = np.zeros((Csr.shape[0], K), np.int64)
     val = np.zeros((Csr.shape[0], K), np.float32)
@@ -2461,23 +2475,94 @@ def isotropy_noise_floor(X, Uo, ri, oi, lo, hi, draws=5, seed=0):
     return float(np.mean(vals))
 
 
+ISO_DENSE_MAX_GB = 1.0   # per scale: separable factors (nx + ny) x n_contact above this size -> banded weights (_IsoBand)
+ISO_BAND_SIGMAS = 5.0    # banded: each contact's weights on the patch grid points within this many sd (exp(-12.5) beyond)
+ISO_BAND_CHUNK = 50_000  # banded: contacts per scatter / gather chunk
+
+
 def _iso_weights(mid, lo, hi, dev):
     """Gaussian weights of contact midpoints in the isotropy patches, per scale (no gradient). The patches lie on a
     regular grid and the Gaussian factorizes, w[(ix, iy), j] = Wx[ix, j] * Wy[iy, j], so only the two factors are
     stored: per scale (Wx, Wy, ok, W) with ok the flattened patches whose total weight W exceeds 20 (W[ok] kept).
-    Same values as the dense patch x contact matrix (_iso_weights_dense) in (nx + ny) x n_contact memory."""
+    Same values as the dense patch x contact matrix (_iso_weights_dense) in (nx + ny) x n_contact memory.
+    Above ISO_DENSE_MAX_GB per scale (very large arrays; 11-30: 1.48M beads, 4.4M contacts, ~6 GB at the 150 scale ran
+    out of GPU memory), banded instead: only the midpoints are kept and each contact's weights on the grid points within
+    ISO_BAND_SIGMAS sd are recomputed chunk by chunk (_IsoBand)."""
     torch = _torch()
     out = []
     with torch.no_grad():
         for L in ISO_SCALES:
             gx = torch.arange(float(lo[0]), float(hi[0]) + L / 2, L / 2, device=dev)
             gy = torch.arange(float(lo[1]), float(hi[1]) + L / 2, L / 2, device=dev)
+            if (len(gx) + len(gy)) * len(mid) * 4 > ISO_DENSE_MAX_GB * 1e9:
+                band = _IsoBand(mid.detach().float(), float(gx[0]), float(gy[0]), L / 2, len(gx), len(gy), L)
+                W = band.scatter(torch.ones(len(mid), 1, device=dev))[:, 0]
+                ok = W > 20
+                out.append(("band", band, ok, W[ok]))
+                continue
             Wx = torch.exp(-(gx[:, None] - mid[None, :, 0]) ** 2 / (2 * L ** 2))     # (nx, n_contact)
             Wy = torch.exp(-(gy[:, None] - mid[None, :, 1]) ** 2 / (2 * L ** 2))     # (ny, n_contact)
             W = (Wx @ Wy.T).reshape(-1)                                            # patch order as meshgrid "ij"
             ok = W > 20
             out.append((Wx, Wy, ok, W[ok]))
     return out
+
+
+class _IsoBand:
+    """Banded isotropy patch weights: contact midpoints and the patch grid (origin, step, nx, ny, sd L). scatter(v) sums
+    v (n_contact, k) into the nx * ny patches with each contact's weights on the grid points within ISO_BAND_SIGMAS sd;
+    gather(g) is its transpose (per contact, the weighted sum of g (nx * ny, k) over the same points)."""
+
+    def __init__(self, mid, x0, y0, step, nx, ny, L):
+        self.mid, self.x0, self.y0, self.step, self.nx, self.ny, self.L = mid, x0, y0, step, nx, ny, L
+        self.B = int(np.ceil(ISO_BAND_SIGMAS * L / step))
+
+    def _chunk(self, j0, j1):
+        torch = _torch()
+        m = self.mid[j0:j1]; off = torch.arange(-self.B, self.B + 1, device=m.device)
+
+        def axis(v, g0, n):
+            i = torch.round((v - g0) / self.step).long()[:, None] + off[None, :]
+            w = torch.exp(-(g0 + i * self.step - v[:, None]) ** 2 / (2 * self.L ** 2))
+            ok = (i >= 0) & (i < n)
+            return i.clamp(0, n - 1), torch.where(ok, w, torch.zeros((), device=m.device))
+        ix, wx = axis(m[:, 0], self.x0, self.nx); iy, wy = axis(m[:, 1], self.y0, self.ny)
+        p = (ix[:, :, None] * self.ny + iy[:, None, :]).reshape(len(m), -1)       # flattened patch index, meshgrid "ij"
+        return p, (wx[:, :, None] * wy[:, None, :]).reshape(len(m), -1)
+
+    def scatter(self, v):
+        torch = _torch()
+        out = torch.zeros(self.nx * self.ny, v.shape[1], dtype=v.dtype, device=v.device)
+        for j0 in range(0, len(self.mid), ISO_BAND_CHUNK):
+            j1 = min(j0 + ISO_BAND_CHUNK, len(self.mid)); p, w = self._chunk(j0, j1)
+            out.index_add_(0, p.reshape(-1), (w[:, :, None] * v[j0:j1, None, :]).reshape(-1, v.shape[1]))
+        return out
+
+    def gather(self, g):
+        torch = _torch()
+        out = torch.empty(len(self.mid), g.shape[1], dtype=g.dtype, device=g.device)
+        for j0 in range(0, len(self.mid), ISO_BAND_CHUNK):
+            j1 = min(j0 + ISO_BAND_CHUNK, len(self.mid)); p, w = self._chunk(j0, j1)
+            out[j0:j1] = (w[:, :, None] * g[p]).sum(1)
+        return out
+
+
+def _iso_band_fn():
+    """autograd: patch sums S = scatter(comp) over the kept patches, backward = gather (weights carry no gradient)."""
+    torch = _torch()
+
+    class F(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, comp, band, ok):
+            ctx.band, ctx.ok = band, ok
+            return band.scatter(comp.detach())[ok]
+
+        @staticmethod
+        def backward(ctx, gS):
+            g = torch.zeros(ctx.band.nx * ctx.band.ny, gS.shape[1], dtype=gS.dtype, device=gS.device)
+            g[ctx.ok] = gS
+            return ctx.band.gather(g), None, None
+    return F
 
 
 def _iso_weights_dense(mid, lo, hi, dev):
@@ -2499,7 +2584,10 @@ def _iso_weights_dense(mid, lo, hi, dev):
 def _patch_means(comp, wt):
     """Weighted mean direction components per kept patch, for separable (Wx, Wy, ok, W) or dense (w, W) weights."""
     torch = _torch()
-    if len(wt) == 4:
+    if isinstance(wt[0], str):                         # banded (very large arrays)
+        _, band, ok, W = wt
+        A = _iso_band_fn().apply(comp, band, ok)
+    elif len(wt) == 4:
         Wx, Wy, ok, W = wt
         A = torch.stack([((Wx * comp[:, k]) @ Wy.T).reshape(-1)[ok] for k in range(comp.shape[1])], 1)
     else:
@@ -2951,16 +3039,31 @@ def refine_fast(X, U, Csr, cnt, tab, c, q, a):
     return X, U
 
 
+def _subset(C, r_ok, o_ok):
+    """C[r_ok][:, o_ok] as CSR; C itself (no copy) when nothing is dropped (11-27: the double fancy index kept a full
+    copy of the counts through every accumap run, 18 mm +3.4 GB)."""
+    r_ok, o_ok = np.asarray(r_ok, bool), np.asarray(o_ok, bool)
+    if r_ok.all() and o_ok.all():
+        return C.tocsr()
+    C = C.tocsr()
+    C = C[np.flatnonzero(r_ok)] if not r_ok.all() else C
+    return (C[:, np.flatnonzero(o_ok)] if not o_ok.all() else C).tocsr()
+
+
 def _drop_diagonal(C):
     """CSR copy of a square sparse matrix without its diagonal (self pairs), vectorized (the LIL round trip used before
     was slow and memory-hungry at ~1e9 nonzeros)."""
     import scipy.sparse as sp
     C = sp.csr_matrix(C)
-    rows = np.repeat(np.arange(C.shape[0]), np.diff(C.indptr))
-    keep = rows != C.indices
+    ip = C.indptr; n = C.shape[0]; keep = np.ones(C.nnz, bool); per_row = np.zeros(n, np.int64)
+    step = max(1, int(np.searchsorted(ip, min(C.nnz, 1 << 26))))    # row blocks: no full row-index array (8 B per nonzero)
+    for i0 in range(0, n, step):
+        i1 = min(i0 + step, n); a, b = int(ip[i0]), int(ip[i1])
+        rb = np.repeat(np.arange(i0, i1), np.diff(ip[i0:i1 + 1])); kb = rb != C.indices[a:b]
+        keep[a:b] = kb; per_row[i0:i1] = np.bincount(rb[kb] - i0, minlength=i1 - i0)
     if keep.all():
         return C
-    indptr = np.concatenate([[0], np.cumsum(np.bincount(rows[keep], minlength=C.shape[0]))])
+    indptr = np.concatenate([[0], np.cumsum(per_row)])
     out = sp.csr_matrix((C.data[keep], C.indices[keep], indptr), shape=C.shape)
     out.eliminate_zeros()
     return out
@@ -2996,7 +3099,7 @@ def _reconstruct_impl(counts, receivers_init, array_diameter, phi=PHI, lam=LAM, 
                 fit_rows=6000, seed=0, verbose=True, shared=False, footprint="disc", force_general=False,
                 exact=False, min_spacing=None, repel_weight=None, n_starts=1, fit_iters=300,
                 kernel_fit="steps", anneal=0.0, kernel=None, isotropy=ISO_WEIGHT, iso_center=False, n_passes=2,
-                log_passes=False, refine_rounds="converge", rounds=1):
+                log_passes=False, refine_rounds="converge", rounds="auto"):
     """Imaging-free reconstruction from a receiver-by-sender count matrix.
 
     counts          (n_receivers, n_senders) non-negative counts (UMIs); dense array or scipy sparse.
@@ -3026,12 +3129,13 @@ def _reconstruct_impl(counts, receivers_init, array_diameter, phi=PHI, lam=LAM, 
                     integer number of rounds.
     n_passes        number of warp + refinement passes (default 2: the first stage and one second stage); each
                     extra pass repeats the second stage (contacts, isotropy warp, refinement) on the current layout.
-    rounds          number of complete runs (default 1), each started from the previous result: kernel re-fitted, all warp
+    rounds          number of complete runs, each started from the previous result: kernel re-fitted, all warp
                     levels and both stages again. Unlike extra passes, a new round re-fits the coarse warp from the current
                     layout, which can undo a large-scale distortion the first round stops short of. The last round is
                     returned; the result has "round_logliks", one per round, for reference only: the log-likelihood does
                     not rank rounds by accuracy (each round refits the kernel and background on a sharper layout).
-                    Recommended: 2 for large arrays. Simulations with known positions (11-25), median error by round 1/2/3:
+                    Default "auto": 2 in large-array mode (LENGTH_REF_UM set), otherwise 1 (as published); pass an
+                    integer to override. Simulations with known positions (11-25), median error by round 1/2/3:
                     Hu-design distinct-bead 12 mm (878k x 207k, H4_2 depth) 20.4 / 16.5 / 16.2 um, log-likelihood 1.0%
                     LOWER after round 2; 6 mm (220k x 52k) 12.1 / 11.1 / 10.9 um; shared 18 mm square 7.4 / 5.4 / 5.3 um;
                     shared 3 x 7.2 mm 16.9 / 16.2 / 15.5 um. On small arrays (shared 3 x 1.5 mm, calibrated distinct-bead
@@ -3065,6 +3169,8 @@ def _reconstruct_impl(counts, receivers_init, array_diameter, phi=PHI, lam=LAM, 
     Beads with no counts are not reconstructed (NaN rows).
     """
     import scipy.sparse as sp
+    if rounds == "auto":
+        rounds = 2 if LENGTH_REF_UM is not None else 1
     if n_starts > 1:
         inits = [receivers_init] + [umap_layout(counts, seed=1000 + k, shared=shared) for k in range(1, n_starts)]
         kw = dict(phi=phi, lam=lam, device=device, fit_rows=fit_rows, seed=seed, verbose=verbose, shared=shared,
@@ -3188,7 +3294,7 @@ def _reconstruct_general(Csr, receivers_init, array_diameter, phi, lam, device, 
         r_ok = o_ok = (rs > 0) | (cs > 0)
     else:
         r_ok, o_ok = rs > 0, cs > 0
-    Cf = Csr[r_ok][:, o_ok].tocsr()
+    Cf = _subset(Csr, r_ok, o_ok)
     s = REF_DIAMETER / float(array_diameter)
     global REPEL_SPACING
     REPEL_SPACING = None if min_spacing is None else float(min_spacing) * s
@@ -3204,8 +3310,7 @@ def _reconstruct_general(Csr, receivers_init, array_diameter, phi, lam, device, 
         kind = f"{Cf.shape[0]} shared beads" if shared else f"{Cf.shape[0]} receivers x {Cf.shape[1]} senders"
         print(f"accumap count model ({'fast' if fast else 'exact general'} path): {kind}, {Cf.sum():.3g} counts, {Cf.nnz} nonzero, "
               f"kernel matrix {cnt.kernel_store}, footprint {footprint if isinstance(footprint, str) else 'polygon'}, "
-              f"device {dev}" + (f" + {len(MULTI_GPU) - 1} more ({100 * cnt.streamed_frac:.0f}% of counts streamed from host)"
-                                 if cnt.parts else ""), flush=True)
+              f"device {dev}" + (f" + {len(MULTI_GPU) - 1} more" if cnt._csr is not None else ""), flush=True)
     global REFINE_ROUNDS
     REFINE_ROUNDS = refine_rounds   # set before the first refinement
     REFINE_LOG.clear()
@@ -3224,8 +3329,11 @@ def _reconstruct_general(Csr, receivers_init, array_diameter, phi, lam, device, 
         v, c = fit_kernel(X0, U0, Cf, dev, n_rows=fit_rows, seed=seed, shared=shared, iters=fit_iters)
     tab = _kernel_table(v, dev)
     ANNEAL, KERNEL_V = (float(anneal) if fast else 0.0), v
+    cnt.restore_parts()                        # MULTI_GPU count shares onto the devices now (deferred past the kernel fit)
     if verbose:
-        print(f"  kernel fit on initial layout, background {c:.2e} ({time.time() - t0:.0f}s)", flush=True)
+        print(f"  kernel fit on initial layout, background {c:.2e} ({time.time() - t0:.0f}s)"
+              + (f"; count shares on {len(MULTI_GPU)} devices, {100 * cnt.streamed_frac:.0f}% streamed from host" if cnt.parts else ""),
+              flush=True)
     stage, ref = (warp_stage_fast, refine_fast if FAST_REFINE else refine_general) if fast else (warp_stage_general, refine_general)
     frac = _warp_subsample_frac(Cf.shape[0] if shared else Cf.shape[0] + Cf.shape[1], fast)
     if frac is not None:
@@ -3318,7 +3426,7 @@ def _fixed_layout(counts, receivers, senders, array_diameter, device):
     s = REF_DIAMETER / float(array_diameter)
     X = torch.tensor(np.asarray(receivers, np.float32)[r_ok] * s, device=dev)
     U = torch.tensor(np.asarray(senders, np.float32)[o_ok] * s, device=dev)
-    Cf = C[r_ok][:, o_ok].tocsr()
+    Cf = _subset(C, r_ok, o_ok)
     return Cf, X, U, _Counts(Cf, dev, False), dev
 
 
@@ -3396,7 +3504,7 @@ def _log_likelihood_impl(counts, receivers, array_diameter, senders=None, shared
     else:
         r_ok = (np.asarray(C.sum(1)).ravel() > 0) & np.isfinite(np.asarray(receivers)).all(1)
         o_ok = (np.asarray(C.sum(0)).ravel() > 0) & np.isfinite(np.asarray(senders)).all(1)
-    Cf = C[r_ok][:, o_ok].tocsr()
+    Cf = _subset(C, r_ok, o_ok)
     cnt = _Counts(Cf, dev, shared)
     X = torch.tensor(np.asarray(receivers)[r_ok] * s, dtype=torch.float32, device=dev)
     U = X if shared else torch.tensor(np.asarray(senders)[o_ok] * s, dtype=torch.float32, device=dev)
