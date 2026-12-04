@@ -29,6 +29,8 @@
                   relocation reach 14.6 / 16.8 / 20.5 / 12.5 um on 2.4:1 / 3:1 / 4:1 / 5:1 rectangles (multilevel start 16.5 /
                   17.1 / 18.9 / 13.0) but 28.7 / 27.5 um on 6:1 / 8:1 strips (17.6 / 13.2), with a ~20 s start instead of ~1600 s.
 
+  start_layout(C, shared, side/diam/footprint)   large-array start: cluster_layout for shared beads up to CLUSTER_MAX_ASPECT
+                                      (needs python-igraph), the multilevel start otherwise (long strips, distinct beads)
   cluster_layout(C, footprint=None)   shared beads (square counts C, n x n) -> (n, 2) start, info (arbitrary units without a
                                       footprint, footprint units with one; reconstruct rescales either way)
 UMAP runs multi-threaded without a fixed seed (umap-learn is single-threaded when seeded), so starts are not exactly
@@ -316,7 +318,7 @@ def select_stretch(C, Y, fp, ts=None, device=None, verbose=True):
     return t, {round(float(a), 3): v for a, v in zip(ts, lls)}
 
 
-def cluster_layout(C, seed=0, n_neighbors=None, n_epochs=None, verbose=True, footprint=None):
+def cluster_layout(C, seed=0, n_neighbors=None, n_epochs=None, verbose=True, footprint=None, device=None):
     """Count-only cluster-arrangement start for shared beads (square counts C, n x n) -> (Y (n, 2), info). With a polygon
     `footprint`, the layout is stretched towards its proportions as far as the count likelihood prefers (select_stretch;
     needs a GPU for large arrays) and twist-repaired if elongated."""
@@ -330,7 +332,7 @@ def cluster_layout(C, seed=0, n_neighbors=None, n_epochs=None, verbose=True, foo
         from . import multilevel as ml
         fp = np.asarray(footprint, float)
         if STRETCH_SELECT and ml.footprint_aspect(fp) <= STRETCH_SELECT_MAX_ASPECT:
-            t, info["stretch_ll"] = select_stretch(C, Y, fp, verbose=verbose)
+            t, info["stretch_ll"] = select_stretch(C, Y, fp, device=device, verbose=verbose)
             Y = partial_stretch(Y, fp, t); info["stretch_t"] = round(t, 3)
         else:
             Y = ml.stretch_to_footprint(np.asarray(Y, float), fp)
@@ -341,4 +343,66 @@ def cluster_layout(C, seed=0, n_neighbors=None, n_epochs=None, verbose=True, foo
             info["twist_repair"] = tinfo
         Y = np.asarray(Y, np.float32)
     info["sec_cluster_start"] = round(time.time() - t0)
+    return Y, info
+
+
+CLUSTER_MAX_ASPECT = 5.0   # start_layout: cluster_layout for footprints up to this aspect, the multilevel start beyond (12-03:
+                           # cluster start + stretch 28.7 / 27.5 um on 6:1 / 8:1 strips vs multilevel 17.6 / 13.2)
+CLUSTER_DISTINCT = False   # distinct beads (Hu design) use the multilevel start: on the calibrated 12 mm Hu simulation (878k
+                           # receivers, ~49 partners each, 20-45% uniform background) cluster_layout_distinct folds the disc
+                           # (arrangement consistency .51 vs .77-.84 on SCOPE-like data): start 1092 um, after accumap 994 um
+                           # (robust medians; multilevel ~22 um after accumap)
+DISC_VERTICES = 128        # disc footprints become this regular polygon for cluster_layout's stretch
+
+
+def _footprint_polygon(side, diam, footprint):
+    from . import multilevel as ml
+    d, fp = ml._footprint(side, diam, footprint)
+    if isinstance(fp, str):                            # "disc"
+        a = np.linspace(0, 2 * np.pi, DISC_VERTICES, endpoint=False); fp = 0.5 * d * np.c_[np.cos(a), np.sin(a)]
+    return d, fp
+
+
+def cluster_layout_distinct(C, footprint, seed=0, device=None, verbose=True, **kw):
+    """cluster_layout for distinct receivers and senders (C: receivers x senders): joint nodes (multilevel.joint_nodes),
+    cluster_layout on them, each receiver at its node's position (receivers without counts at the centre). Not the default
+    (CLUSTER_DISTINCT): folds the 12 mm Hu simulation.
+    -> (n_receiver, 2) receiver start, info."""
+    from . import multilevel as ml
+    t0 = time.time(); lab, S = ml.joint_nodes(C)
+    if verbose:
+        print(f"  joint nodes: {C.shape[0]:,} receivers + {C.shape[1]:,} senders -> {S.shape[0]:,} nodes, {S.nnz:,} nonzero "
+              f"({time.time() - t0:.0f} s)", flush=True)
+    Y, info = cluster_layout(S, seed=seed, footprint=footprint, device=device, verbose=verbose, **kw)
+    E = np.zeros((C.shape[0], 2), np.float32); ok = lab >= 0
+    E[ok] = Y[lab[ok]]
+    info["joint_nodes"] = int(S.shape[0])
+    return E, info
+
+
+def start_layout(C, shared=True, side=None, diam=None, footprint=None, seed=0, device="cuda:0", verbose=True):
+    """Starting layout for a large array: cluster_layout for shared beads with footprints up to CLUSTER_MAX_ASPECT when
+    python-igraph is available, else the multilevel start (multilevel_layout; distinct receivers x senders always
+    multilevel_layout_distinct, see CLUSTER_DISTINCT). Footprint as multilevel_layout: square `side`, or `footprint` "disc" (with `diam`) or a
+    polygon. -> (n, 2) start (receivers for distinct beads), info (info["start"] = "cluster" or "multilevel")."""
+    from . import multilevel as ml
+    d, fp = _footprint_polygon(side, diam, footprint)
+    aspect = ml.footprint_aspect(fp)
+    try:
+        import igraph  # noqa: F401
+        have_igraph = True
+    except ImportError:
+        have_igraph = False
+    if have_igraph and aspect <= CLUSTER_MAX_ASPECT and (shared or CLUSTER_DISTINCT):
+        Y, info = (cluster_layout(C, seed=seed, footprint=fp, device=device, verbose=verbose) if shared else
+                   cluster_layout_distinct(C, fp, seed=seed, device=device, verbose=verbose))
+        info["start"] = "cluster"
+    else:
+        if verbose and not have_igraph:
+            print("  start_layout: python-igraph not installed -> multilevel start", flush=True)
+        Y, info = (ml.multilevel_layout(C, side=side, diam=diam, footprint=footprint, seed=seed, device=device, verbose=verbose)
+                   if shared else ml.multilevel_layout_distinct(C, d, footprint=footprint if footprint is not None else
+                                                                 (fp if side is not None else "disc"),
+                                                                 seed=seed, device=device, verbose=verbose))
+        info["start"] = "multilevel"
     return Y, info
