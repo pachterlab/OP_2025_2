@@ -9,6 +9,7 @@
   large_sim       simulate_shared_array (large shared-bead arrays with known truth)
   multilevel      multilevel_layout, multilevel_layout_distinct (starting layouts for large arrays), relocate_passes,
                   twist_repair
+  cluster_start   cluster_layout (count-only cluster-arrangement start for large shared-bead arrays; needs python-igraph)
 """
 from .count_model import reconstruct, umap_layout, contact_anisotropy, fit_kernel_at, log_likelihood
 from .metrics import evaluate, neighbors_kept, similarity_align
@@ -16,8 +17,9 @@ from .realistic_sim import simulate_realistic
 from .real_data import load_hu
 from .large_sim import simulate_shared_array
 from .multilevel import multilevel_layout, multilevel_layout_distinct, relocate_passes, twist_repair
+from .cluster_start import cluster_layout
 
 __all__ = ["reconstruct", "umap_layout", "contact_anisotropy", "fit_kernel_at", "log_likelihood",
            "evaluate", "neighbors_kept", "similarity_align", "simulate_realistic", "load_hu",
            "simulate_shared_array", "multilevel_layout", "multilevel_layout_distinct", "relocate_passes",
-           "twist_repair"]
+           "twist_repair", "cluster_layout"]
