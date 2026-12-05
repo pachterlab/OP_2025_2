@@ -42,6 +42,10 @@ from .multilevel import njit, _topk_nb
 GRAPH_K = 50          # Leiden graph: union of each bead's GRAPH_K strongest partners
 KCORE = 20            # beads with fewer partners (iteratively) are placed after UMAP
 PAGA_K = 250          # nearest partners per bead for PAGA (and the pool for UMAP_NEIGHBORS)
+PAGA_LINK_K = None    # PAGA connectivities from only the first PAGA_LINK_K of them (None: all PAGA_K)
+                      # 12-05: GRAPH_K = PAGA_LINK_K = 20 fixes the background-heavy 12 mm Hu sim (fold 994 -> 15.7 um) but
+                      # breaks shared beads: eye chart final ll -3.88e9 vs -3.41e9 (right letters rot>20 deg 94% vs 7.5%),
+                      # shape I1 2446 vs 12.5 um, shape A start 225 vs 106 um. Keep 50 / None for shared beads
 N_ARRANGE = 20        # cluster arrangements tried
 CONSIST_K = 6         # consistency score: most-linked vs nearest clusters
 PAGA_THRESHOLD = 0.5  # PAGA edges kept for the first layout (scanpy's pl.paga threshold in SCOPE's code)
@@ -54,6 +58,8 @@ UMAP_EPOCHS = 500
 UMAP_KW = dict(min_dist=0.15, repulsion_strength=5.0, local_connectivity=2, learning_rate=1.0, negative_sample_rate=2)
 INIT_NOISE = 1e-3     # bead jitter around its cluster's position (arrangement scaled to [-1, 1]); SCOPE: 0.1 on [-100, 100]
 LEIDEN_ITERATIONS = 2
+IMPLICIT_S = True     # 12-04: never build S = A + A^T (nor S[core][:, core]); k-core / strongest partners merge rows of A and A^T
+                      # (A shares C's index arrays). Eye chart (942M nonzero): S alone had 1.9B nonzero; host peak was 105 GB
 STRETCH_SELECT = True     # with a footprint: choose how far to stretch by the count likelihood (select_stretch), not always fully
 STRETCH_SELECT_MAX_ASPECT = 5.0   # longer footprints: always the full stretch (12-03: likelihood-chosen 0.66 / 0.41 on 6:1 / 8:1
                                   # strips -> 35.9 um / shattered 2245 um vs 28.7 / 27.5 full; the unrepaired strip start is twisted)
@@ -68,6 +74,89 @@ def similarity(C):
     S = (A + A.T).tocsr(); S.setdiag(0); S.eliminate_zeros(); S.sort_indices()
     S.data = S.data.astype(np.float32)
     return S
+
+
+def similarity_parts(C):
+    """(A, A^T) of SCOPE's normalization (similarity: S = A + A^T, diagonal dropped), A float32 sharing C's index arrays."""
+    C = sp.csr_matrix(C)
+    if not C.has_sorted_indices:
+        C = C.copy(); C.sort_indices()
+    s = np.asarray(C.sum(1), np.float64).ravel() + np.asarray(C.sum(0), np.float64).ravel()
+    inv = (1.0 / np.where(s > 0, s, 1)).astype(np.float64)
+    A = sp.csr_matrix((_scale_rows_nb(C.indptr, C.data, inv), C.indices, C.indptr), shape=C.shape)
+    AT = A.T.tocsr(); AT.sort_indices()
+    return A, AT
+
+
+@njit(cache=True)
+def _scale_rows_nb(indptr, data, inv):
+    out = np.empty(len(data), np.float32)
+    for i in range(len(indptr) - 1):
+        for p in range(indptr[i], indptr[i + 1]):
+            out[p] = np.float32(data[p] * inv[i])
+    return out
+
+
+@njit(cache=True)
+def _union_row(ap, ai, ad, bp, bi, bd, i, cols, vals):
+    """Row i of S = A + B (B = A^T; sorted indices), diagonal dropped, into cols / vals -> length."""
+    p, pe, q, qe, m = ap[i], ap[i + 1], bp[i], bp[i + 1], 0
+    while p < pe or q < qe:
+        if q >= qe or (p < pe and ai[p] < bi[q]):
+            j = ai[p]; v = np.float64(ad[p]); p += 1
+        elif p >= pe or bi[q] < ai[p]:
+            j = bi[q]; v = np.float64(bd[q]); q += 1
+        else:
+            j = ai[p]; v = np.float64(ad[p]) + np.float64(bd[q]); p += 1; q += 1
+        if j != i:
+            cols[m] = j; vals[m] = np.float32(v); m += 1
+    return m
+
+
+@njit(cache=True)
+def _kcore_union_nb(ap, ai, ad, bp, bi, bd, k):
+    """_kcore_nb on the pattern of A + A^T (diagonal dropped) without forming it."""
+    n = len(ap) - 1; deg = np.empty(n, np.int64); alive = np.ones(n, np.bool_)
+    w = 0
+    for i in range(n):
+        w = max(w, ap[i + 1] - ap[i] + bp[i + 1] - bp[i])
+    cols = np.empty(w, np.int64); vals = np.empty(w, np.float32)
+    stack = np.empty(n, np.int64); top = 0
+    for i in range(n):
+        deg[i] = _union_row(ap, ai, ad, bp, bi, bd, i, cols, vals)
+        if deg[i] < k:
+            alive[i] = False; stack[top] = i; top += 1
+    while top > 0:
+        top -= 1; i = stack[top]
+        m = _union_row(ap, ai, ad, bp, bi, bd, i, cols, vals)
+        for t in range(m):
+            j = cols[t]
+            if alive[j]:
+                deg[j] -= 1
+                if deg[j] < k:
+                    alive[j] = False; stack[top] = j; top += 1
+    return alive
+
+
+@njit(cache=True)
+def _topk_union_nb(ap, ai, ad, bp, bi, bd, k, rows, local):
+    """_topk_rows_nb on rows `rows` of S = A + A^T restricted to columns with local[j] >= 0 (renumbered to local[j])."""
+    n = len(rows); ind = np.full((n, k), -1, np.int64); val = np.zeros((n, k), np.float32); cnt = np.zeros(n, np.int64)
+    w = 0
+    for i in range(len(ap) - 1):
+        w = max(w, ap[i + 1] - ap[i] + bp[i + 1] - bp[i])
+    cols = np.empty(w, np.int64); vals = np.empty(w, np.float32); cc = np.empty(w, np.int64); vv = np.empty(w, np.float32)
+    for r in range(n):
+        m = _union_row(ap, ai, ad, bp, bi, bd, rows[r], cols, vals); mm = 0
+        for t in range(m):
+            if local[cols[t]] >= 0:
+                cc[mm] = local[cols[t]]; vv[mm] = vals[t]; mm += 1
+        if mm > 0:
+            sel = np.argsort(-vv[:mm])[:k]
+            for t in range(len(sel)):
+                ind[r, t] = cc[sel[t]]; val[r, t] = vv[sel[t]]
+            cnt[r] = len(sel)
+    return ind, val, cnt
 
 
 @njit(cache=True)
@@ -126,20 +215,29 @@ def _pad_nb(ind, cnt, lab, order, starts, ends, seed):
     return ind, cnt
 
 
-def leiden(S, k=None, seed=0):
-    """Leiden (modularity, no size cap) on the union of each bead's k strongest partners (weights from S)."""
+def leiden(S, k=None, seed=0, parts=None):
+    """Leiden (modularity, no size cap) on the union of each bead's k strongest partners (weights from S; or from
+    parts = (A, A^T) of S = A + A^T without forming S)."""
     try:
         import igraph as ig
     except ImportError as e:
         raise ImportError("cluster_layout needs python-igraph (pip install igraph)") from e
     k = k or GRAPH_K
-    r, c = _topk_nb(S.indptr, S.indices, S.data, k)
-    P = sp.csr_matrix((np.ones(len(r), np.float32), (r, c)), shape=S.shape)
-    U = sp.triu(S.multiply((P + P.T) > 0), 1).tocoo()
+    if parts is not None:
+        A, AT = parts; n = A.shape[0]
+        ind, val, cnt = _topk_union_nb(A.indptr, A.indices, A.data, AT.indptr, AT.indices, AT.data, k,
+                                       np.arange(n, dtype=np.int64), np.arange(n, dtype=np.int64))
+        ok = ind >= 0; r = np.repeat(np.arange(n), ok.sum(1))
+        P = sp.csr_matrix((val[ok], (r, ind[ok])), shape=(n, n)); del ind, val, ok, r
+        U = sp.triu(P.maximum(P.T), 1).tocoo()                       # S is symmetric: either direction carries S_ij
+    else:
+        r, c = _topk_nb(S.indptr, S.indices, S.data, k)
+        P = sp.csr_matrix((np.ones(len(r), np.float32), (r, c)), shape=S.shape)
+        U = sp.triu(S.multiply((P + P.T) > 0), 1).tocoo()
     try:
-        g = ig.Graph(n=S.shape[0], edges=np.c_[U.row, U.col], directed=False)
+        g = ig.Graph(n=U.shape[0], edges=np.c_[U.row, U.col], directed=False)
     except Exception:                                              # older python-igraph: edge list only
-        g = ig.Graph(n=S.shape[0], edges=np.c_[U.row, U.col].tolist(), directed=False)
+        g = ig.Graph(n=U.shape[0], edges=np.c_[U.row, U.col].tolist(), directed=False)
     g.es["weight"] = U.data.astype(np.float64).tolist()
     random.seed(seed)                                              # python-igraph draws from Python's random module
     part = g.community_leiden(objective_function="modularity", weights="weight", n_iterations=LEIDEN_ITERATIONS)
@@ -216,15 +314,28 @@ def prepare(C, seed=0, verbose=True, S=None):
     """Everything before UMAP -> dict (S, core, lab, ind / dist (PAGA_K nearest, padded), P arrangement, init, info)."""
     t0 = time.time(); info = {}
     log = (lambda m: print(f"  cluster start [{time.time() - t0:6.0f} s] {m}", flush=True)) if verbose else (lambda m: None)
-    S = similarity(C) if S is None else S; n = S.shape[0]
-    log(f"similarity: {n:,} beads, {S.nnz:,} nonzero")
-    lab_all, n_edges = leiden(S, seed=seed)
-    log(f"Leiden: {lab_all.max() + 1} clusters on {n_edges:,} edges")
-    core = np.nonzero(_kcore_nb(S.indptr, S.indices, KCORE))[0]
-    Sk = S[core][:, core].tocsr(); Sk.sort_indices()
+    implicit = IMPLICIT_S and S is None
+    if implicit:
+        A, AT = similarity_parts(C); n = A.shape[0]; S = (A, AT)
+        log(f"similarity parts: {n:,} beads, A {A.nnz:,} nonzero (S = A + A^T not formed)")
+        lab_all, n_edges = leiden(None, seed=seed, parts=S)
+        log(f"Leiden: {lab_all.max() + 1} clusters on {n_edges:,} edges")
+        alive = _kcore_union_nb(A.indptr, A.indices, A.data, AT.indptr, AT.indices, AT.data, KCORE); core = np.nonzero(alive)[0]
+    else:
+        S = similarity(C) if S is None else S; n = S.shape[0]
+        log(f"similarity: {n:,} beads, {S.nnz:,} nonzero")
+        lab_all, n_edges = leiden(S, seed=seed)
+        log(f"Leiden: {lab_all.max() + 1} clusters on {n_edges:,} edges")
+        core = np.nonzero(_kcore_nb(S.indptr, S.indices, KCORE))[0]
     _, lab = np.unique(lab_all[core], return_inverse=True); lab = lab.astype(np.int64); KC = int(lab.max()) + 1
     kp = min(PAGA_K, len(core) - 1)
-    ind, val, cnt = _topk_rows_nb(Sk.indptr, Sk.indices, Sk.data, kp)
+    if implicit:
+        local = np.full(n, -1, np.int64); local[core] = np.arange(len(core))
+        ind, val, cnt = _topk_union_nb(A.indptr, A.indices, A.data, AT.indptr, AT.indices, AT.data, kp, core.astype(np.int64), local)
+        del local
+    else:
+        Sk = S[core][:, core].tocsr(); Sk.sort_indices()
+        ind, val, cnt = _topk_rows_nb(Sk.indptr, Sk.indices, Sk.data, kp); del Sk
     short = cnt < kp
     x = 101 * val.astype(np.float64) / (100 * val + 1)
     dist = np.where(ind >= 0, -np.log(np.maximum(x, 1e-30)), 0.0)
@@ -239,7 +350,8 @@ def prepare(C, seed=0, verbose=True, S=None):
     del val, x
     log(f"k-core: {len(core):,} beads; {int(short.sum()):,} with < {kp} partners padded within their cluster")
     ok = ind >= 0                                                  # (a cluster smaller than kp can leave slots empty)
-    conn, raw = paga_connectivities(lab, np.where(ok, ind, np.arange(len(core))[:, None]))
+    kl = ind.shape[1] if PAGA_LINK_K is None else min(PAGA_LINK_K, ind.shape[1])
+    conn, raw = paga_connectivities(lab, np.where(ok, ind, np.arange(len(core))[:, None])[:, :kl])
     P, scores, cands = arrange(conn, raw, seed=seed)
     info.update(clusters=KC, kcore_beads=int(len(core)), arrangement_consistency=round(max(scores), 4),
                 arrangement_chosen=int(np.argmax(scores)))
@@ -262,15 +374,18 @@ def embed(ind, dist, init, pad_d, n_neighbors=None, n_epochs=None):
 
 
 def place_leftovers(S, core, Yk):
-    """Full layout: k-core beads at Yk, the others at the similarity-weighted mean of their placed partners."""
-    n = S.shape[0]
+    """Full layout: k-core beads at Yk, the others at the similarity-weighted mean of their placed partners (S, or (A, A^T)
+    of S = A + A^T)."""
+    parts = isinstance(S, tuple)
+    n = S[0].shape[0] if parts else S.shape[0]
     Y = np.full((n, 2), np.nan, np.float32); Y[core] = Yk
     placed = np.zeros(n, bool); placed[core] = True
     for _ in range(10):                                            # leftovers: weighted mean of placed partners
         todo = np.nonzero(~placed)[0]
         if len(todo) == 0:
             break
-        R = S[todo].tocsr(); R = R.multiply(placed[None, :]).tocsr(); w = np.asarray(R.sum(1)).ravel(); got = w > 0
+        R = (S[0][todo] + S[1][todo]).tocsr() if parts else S[todo].tocsr()
+        R = R.multiply(placed[None, :]).tocsr(); w = np.asarray(R.sum(1)).ravel(); got = w > 0
         if not got.any():
             break
         Yp = np.nan_to_num(Y)
@@ -328,6 +443,7 @@ def cluster_layout(C, seed=0, n_neighbors=None, n_epochs=None, verbose=True, foo
     if verbose:
         print(f"  cluster start [{time.time() - t0:6.0f} s] UMAP done", flush=True)
     Y, info["unplaced_after_partners"] = place_leftovers(d["S"], d["core"], Yk)
+    del d, Yk          # 12-04: A, A^T and the partner tables (~18 GB on the eye chart) before the stretch likelihoods (peak 55 -> ~40 GB)
     if footprint is not None:
         from . import multilevel as ml
         fp = np.asarray(footprint, float)
